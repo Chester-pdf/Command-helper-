@@ -1,0 +1,574 @@
+# Command helper+ (Fabric 1.21.1), этап 1: переводы в подсказках команд.
+# Положи этот файл в репозиторий как .github/workflows/build.yml
+# и запусти Actions -> Build -> Run workflow. Готовый jar будет в Artifacts.
+name: Build
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+
+      - name: Generate project
+        run: |
+          mkdir -p gen
+          cd gen
+          mkdir -p src/main/java/dev/commandhelperplus/mixin
+          mkdir -p src/main/resources/assets/commandhelperplus/lang
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'commandhelperplus'
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2G
+          minecraft_version=1.21.1
+          yarn_mappings=1.21.1+build.3
+          loader_version=0.16.9
+          mod_version=1.0.0
+          maven_group=dev.commandhelperplus
+          archives_base_name=commandhelperplus
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'fabric-loom' version '1.7-SNAPSHOT'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 21
+          }
+
+          java {
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          EOF
+
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "commandhelperplus",
+            "version": "${version}",
+            "name": "Command helper+",
+            "description": "Переводы и пояснения в подсказках команд Minecraft.",
+            "authors": [],
+            "license": "MIT",
+            "environment": "client",
+            "mixins": [ "commandhelperplus.mixins.json" ],
+            "depends": {
+              "fabricloader": ">=0.16.0",
+              "minecraft": "~1.21.1",
+              "java": ">=21"
+            }
+          }
+          EOF
+
+          cat > src/main/resources/commandhelperplus.mixins.json <<'EOF'
+          {
+            "required": true,
+            "package": "dev.commandhelperplus.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": [
+              "SuggestionWindowMixin",
+              "ChatInputSuggestorMixin"
+            ],
+            "injectors": {
+              "defaultRequire": 1
+            }
+          }
+          EOF
+
+          cat > src/main/java/dev/commandhelperplus/Translator.java <<'EOF'
+          package dev.commandhelperplus;
+
+          import net.minecraft.client.resource.language.I18n;
+
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          public final class Translator {
+              private static final String MOD = "commandhelperplus";
+              private static final String[] GAME_KEYS = {"item", "block", "entity", "enchantment", "effect", "biome"};
+              private static final Pattern ARG = Pattern.compile("<([A-Za-z0-9_]+)>");
+
+              private Translator() {
+              }
+
+              private static String lookup(String key) {
+                  return I18n.hasTranslation(key) ? I18n.translate(key) : null;
+              }
+
+              /** Перевод одного варианта из списка подсказок (команда, предмет, моб, зачарование...). */
+              public static String translateSuggestion(String raw) {
+                  if (raw == null || raw.isEmpty()) {
+                      return null;
+                  }
+                  String text = raw.startsWith("#") ? raw.substring(1) : raw;
+                  String ns = "minecraft";
+                  String path = text;
+                  int colon = text.indexOf(':');
+                  if (colon >= 0) {
+                      ns = text.substring(0, colon);
+                      path = text.substring(colon + 1);
+                  }
+                  if (path.isEmpty() || path.indexOf('/') >= 0) {
+                      return null;
+                  }
+
+                  String result = lookup(MOD + ".lit." + text);
+                  if (result == null) {
+                      for (String prefix : GAME_KEYS) {
+                          result = lookup(prefix + "." + ns + "." + path);
+                          if (result != null) {
+                              break;
+                          }
+                      }
+                  }
+                  if (result == null) {
+                      result = lookup("gamerule." + text);
+                  }
+                  if (result == null || result.isEmpty()) {
+                      return null;
+                  }
+                  String plain = path.replace('_', ' ');
+                  if (result.equalsIgnoreCase(plain) || result.equalsIgnoreCase(text)) {
+                      return null;
+                  }
+                  return result;
+              }
+
+              /** Перевод подсказки вида [<scale>] -> [<масштаб>]. */
+              public static String translateUsage(String usage) {
+                  if (usage == null || usage.indexOf('<') < 0) {
+                      return usage;
+                  }
+                  Matcher m = ARG.matcher(usage);
+                  StringBuilder sb = new StringBuilder();
+                  while (m.find()) {
+                      String name = m.group(1);
+                      String tr = lookup(MOD + ".arg." + name);
+                      String replacement = tr != null ? "<" + tr + ">" : m.group();
+                      m.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+                  }
+                  m.appendTail(sb);
+                  return sb.toString();
+              }
+          }
+          EOF
+
+          cat > src/main/java/dev/commandhelperplus/mixin/SuggestionWindowMixin.java <<'EOF'
+          package dev.commandhelperplus.mixin;
+
+          import com.mojang.brigadier.suggestion.Suggestion;
+          import dev.commandhelperplus.Translator;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.font.TextRenderer;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.util.math.Rect2i;
+          import org.spongepowered.asm.mixin.Final;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.Shadow;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          import java.util.List;
+
+          @Mixin(targets = "net.minecraft.client.gui.screen.ChatInputSuggestor$SuggestionWindow")
+          public abstract class SuggestionWindowMixin {
+              @Shadow
+              @Final
+              private Rect2i area;
+
+              @Shadow
+              @Final
+              private List<Suggestion> suggestions;
+
+              @Shadow
+              private int inWindowIndex;
+
+              @Inject(method = "render", at = @At("TAIL"))
+              private void commandhelperplus$drawTranslations(DrawContext context, int mouseX, int mouseY, CallbackInfo ci) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  TextRenderer tr = mc.textRenderer;
+                  int rows = this.area.getHeight() / 12;
+                  int screenW = mc.getWindow().getScaledWidth();
+
+                  context.getMatrices().push();
+                  context.getMatrices().translate(0.0F, 0.0F, 400.0F);
+                  for (int k = 0; k < rows; k++) {
+                      int idx = k + this.inWindowIndex;
+                      if (idx >= this.suggestions.size()) {
+                          break;
+                      }
+                      String label = Translator.translateSuggestion(this.suggestions.get(idx).getText());
+                      if (label == null) {
+                          continue;
+                      }
+                      int w = tr.getWidth(label);
+                      int x = this.area.getX() + this.area.getWidth() + 4;
+                      if (x + w + 2 > screenW) {
+                          x = this.area.getX() - w - 6;
+                      }
+                      int y = this.area.getY() + 12 * k;
+                      context.fill(x - 2, y, x + w + 2, y + 12, 0xD0000000);
+                      context.drawTextWithShadow(tr, label, x, y + 2, 0xFF55FFFF);
+                  }
+                  context.getMatrices().pop();
+              }
+          }
+          EOF
+
+          cat > src/main/java/dev/commandhelperplus/mixin/ChatInputSuggestorMixin.java <<'EOF'
+          package dev.commandhelperplus.mixin;
+
+          import dev.commandhelperplus.Translator;
+          import net.minecraft.client.gui.screen.ChatInputSuggestor;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Redirect;
+
+          import java.util.Map;
+
+          @Mixin(ChatInputSuggestor.class)
+          public abstract class ChatInputSuggestorMixin {
+              @Redirect(
+                      method = "showUsages",
+                      at = @At(value = "INVOKE", target = "Ljava/util/Map$Entry;getValue()Ljava/lang/Object;"),
+                      require = 0
+              )
+              private Object commandhelperplus$translateUsage(Map.Entry<?, ?> entry) {
+                  Object value = entry.getValue();
+                  if (value instanceof String s) {
+                      return Translator.translateUsage(s);
+                  }
+                  return value;
+              }
+          }
+          EOF
+
+          cat > src/main/resources/assets/commandhelperplus/lang/ru_ru.json <<'EOF'
+          {
+            "commandhelperplus.lit.advancement": "достижения",
+            "commandhelperplus.lit.attribute": "атрибуты сущности",
+            "commandhelperplus.lit.ban": "забанить игрока",
+            "commandhelperplus.lit.ban-ip": "забанить по IP",
+            "commandhelperplus.lit.banlist": "список банов",
+            "commandhelperplus.lit.bossbar": "полоса босса",
+            "commandhelperplus.lit.clear": "очистить / ясная погода",
+            "commandhelperplus.lit.clone": "копировать область",
+            "commandhelperplus.lit.damage": "нанести урон",
+            "commandhelperplus.lit.data": "данные (NBT)",
+            "commandhelperplus.lit.datapack": "датапаки",
+            "commandhelperplus.lit.defaultgamemode": "режим игры по умолчанию",
+            "commandhelperplus.lit.deop": "снять права оператора",
+            "commandhelperplus.lit.difficulty": "сложность",
+            "commandhelperplus.lit.effect": "эффекты",
+            "commandhelperplus.lit.enchant": "зачаровать предмет",
+            "commandhelperplus.lit.execute": "выполнить от имени / по условию",
+            "commandhelperplus.lit.experience": "опыт",
+            "commandhelperplus.lit.xp": "опыт",
+            "commandhelperplus.lit.fill": "заполнить область блоками",
+            "commandhelperplus.lit.fillbiome": "заменить биом в области",
+            "commandhelperplus.lit.forceload": "держать чанки загруженными",
+            "commandhelperplus.lit.function": "запустить функцию",
+            "commandhelperplus.lit.gamemode": "режим игры",
+            "commandhelperplus.lit.gamerule": "игровое правило",
+            "commandhelperplus.lit.give": "выдать предмет",
+            "commandhelperplus.lit.help": "справка по командам",
+            "commandhelperplus.lit.item": "предмет",
+            "commandhelperplus.lit.kick": "выгнать игрока",
+            "commandhelperplus.lit.kill": "убить",
+            "commandhelperplus.lit.list": "список",
+            "commandhelperplus.lit.locate": "найти структуру или биом",
+            "commandhelperplus.lit.loot": "добыча (лут)",
+            "commandhelperplus.lit.me": "действие от своего имени",
+            "commandhelperplus.lit.msg": "личное сообщение",
+            "commandhelperplus.lit.op": "выдать права оператора",
+            "commandhelperplus.lit.pardon": "разбанить",
+            "commandhelperplus.lit.particle": "создать частицы",
+            "commandhelperplus.lit.place": "создать структуру",
+            "commandhelperplus.lit.playsound": "проиграть звук",
+            "commandhelperplus.lit.random": "случайное число",
+            "commandhelperplus.lit.recipe": "рецепты",
+            "commandhelperplus.lit.reload": "перезагрузить данные",
+            "commandhelperplus.lit.return": "вернуть значение",
+            "commandhelperplus.lit.ride": "посадить на сущность",
+            "commandhelperplus.lit.say": "сказать всем",
+            "commandhelperplus.lit.schedule": "отложить функцию",
+            "commandhelperplus.lit.scoreboard": "таблица счёта",
+            "commandhelperplus.lit.seed": "сид мира",
+            "commandhelperplus.lit.setblock": "поставить блок",
+            "commandhelperplus.lit.setworldspawn": "точка спавна мира",
+            "commandhelperplus.lit.spawnpoint": "точка возрождения",
+            "commandhelperplus.lit.spectate": "наблюдать за сущностью",
+            "commandhelperplus.lit.spreadplayers": "разбросать игроков",
+            "commandhelperplus.lit.stop": "остановить сервер",
+            "commandhelperplus.lit.stopsound": "остановить звук",
+            "commandhelperplus.lit.summon": "призвать сущность",
+            "commandhelperplus.lit.tag": "теги сущности",
+            "commandhelperplus.lit.team": "команды",
+            "commandhelperplus.lit.teammsg": "сообщение своей команде",
+            "commandhelperplus.lit.tell": "личное сообщение",
+            "commandhelperplus.lit.tellraw": "сообщение в JSON",
+            "commandhelperplus.lit.time": "время",
+            "commandhelperplus.lit.title": "заголовок на экране",
+            "commandhelperplus.lit.tp": "телепортировать",
+            "commandhelperplus.lit.teleport": "телепортировать",
+            "commandhelperplus.lit.trigger": "триггер",
+            "commandhelperplus.lit.w": "личное сообщение",
+            "commandhelperplus.lit.weather": "погода",
+            "commandhelperplus.lit.whitelist": "белый список",
+            "commandhelperplus.lit.worldborder": "граница мира",
+
+            "commandhelperplus.lit.set": "установить",
+            "commandhelperplus.lit.add": "добавить",
+            "commandhelperplus.lit.remove": "удалить",
+            "commandhelperplus.lit.query": "узнать",
+            "commandhelperplus.lit.get": "получить",
+            "commandhelperplus.lit.day": "день",
+            "commandhelperplus.lit.night": "ночь",
+            "commandhelperplus.lit.noon": "полдень",
+            "commandhelperplus.lit.midnight": "полночь",
+            "commandhelperplus.lit.daytime": "время суток",
+            "commandhelperplus.lit.gametime": "игровое время",
+            "commandhelperplus.lit.rain": "дождь",
+            "commandhelperplus.lit.thunder": "гроза",
+            "commandhelperplus.lit.survival": "выживание",
+            "commandhelperplus.lit.creative": "творческий",
+            "commandhelperplus.lit.adventure": "приключение",
+            "commandhelperplus.lit.spectator": "наблюдатель",
+            "commandhelperplus.lit.peaceful": "мирная",
+            "commandhelperplus.lit.easy": "лёгкая",
+            "commandhelperplus.lit.normal": "нормальная",
+            "commandhelperplus.lit.hard": "сложная",
+            "commandhelperplus.lit.reset": "сбросить",
+            "commandhelperplus.lit.enable": "включить",
+            "commandhelperplus.lit.disable": "выключить",
+            "commandhelperplus.lit.value": "значение",
+            "commandhelperplus.lit.max": "максимум",
+            "commandhelperplus.lit.replace": "заменить",
+            "commandhelperplus.lit.destroy": "с разрушением",
+            "commandhelperplus.lit.keep": "оставить",
+            "commandhelperplus.lit.hollow": "полая",
+            "commandhelperplus.lit.outline": "только контур",
+            "commandhelperplus.lit.grant": "выдать",
+            "commandhelperplus.lit.revoke": "отозвать",
+            "commandhelperplus.lit.only": "только",
+            "commandhelperplus.lit.from": "от",
+            "commandhelperplus.lit.until": "до",
+            "commandhelperplus.lit.through": "включая",
+            "commandhelperplus.lit.everything": "всё",
+            "commandhelperplus.lit.modify": "изменить",
+            "commandhelperplus.lit.merge": "объединить",
+            "commandhelperplus.lit.join": "присоединиться",
+            "commandhelperplus.lit.leave": "покинуть",
+            "commandhelperplus.lit.players": "игроки",
+            "commandhelperplus.lit.objectives": "цели счёта",
+            "commandhelperplus.lit.center": "центр",
+            "commandhelperplus.lit.warning": "предупреждение",
+            "commandhelperplus.lit.distance": "расстояние",
+            "commandhelperplus.lit.at": "на позиции сущности",
+            "commandhelperplus.lit.as": "от имени сущности",
+            "commandhelperplus.lit.in": "в измерении",
+            "commandhelperplus.lit.positioned": "на координатах",
+            "commandhelperplus.lit.rotated": "с поворотом",
+            "commandhelperplus.lit.facing": "лицом к",
+            "commandhelperplus.lit.align": "выровнять",
+            "commandhelperplus.lit.anchored": "якорь (глаза/ноги)",
+            "commandhelperplus.lit.if": "если",
+            "commandhelperplus.lit.unless": "если не",
+            "commandhelperplus.lit.store": "сохранить результат",
+            "commandhelperplus.lit.run": "выполнить команду",
+            "commandhelperplus.lit.entity": "сущность",
+            "commandhelperplus.lit.block": "блок",
+            "commandhelperplus.lit.score": "счёт",
+            "commandhelperplus.lit.biome": "биом",
+            "commandhelperplus.lit.structure": "структура",
+            "commandhelperplus.lit.storage": "хранилище данных",
+            "commandhelperplus.lit.true": "да",
+            "commandhelperplus.lit.false": "нет",
+            "commandhelperplus.lit.infinite": "бесконечно",
+
+            "commandhelperplus.arg.targets": "цели",
+            "commandhelperplus.arg.target": "цель",
+            "commandhelperplus.arg.pos": "координаты",
+            "commandhelperplus.arg.position": "координаты",
+            "commandhelperplus.arg.location": "место",
+            "commandhelperplus.arg.destination": "куда",
+            "commandhelperplus.arg.source": "источник",
+            "commandhelperplus.arg.from": "от",
+            "commandhelperplus.arg.to": "до",
+            "commandhelperplus.arg.start": "начало",
+            "commandhelperplus.arg.end": "конец",
+            "commandhelperplus.arg.rotation": "поворот",
+            "commandhelperplus.arg.entity": "сущность",
+            "commandhelperplus.arg.entities": "сущности",
+            "commandhelperplus.arg.item": "предмет",
+            "commandhelperplus.arg.block": "блок",
+            "commandhelperplus.arg.amount": "количество",
+            "commandhelperplus.arg.count": "количество",
+            "commandhelperplus.arg.value": "значение",
+            "commandhelperplus.arg.scale": "масштаб",
+            "commandhelperplus.arg.seconds": "секунды",
+            "commandhelperplus.arg.ticks": "тики",
+            "commandhelperplus.arg.amplifier": "уровень эффекта",
+            "commandhelperplus.arg.effect": "эффект",
+            "commandhelperplus.arg.enchantment": "зачарование",
+            "commandhelperplus.arg.level": "уровень",
+            "commandhelperplus.arg.duration": "длительность",
+            "commandhelperplus.arg.time": "время",
+            "commandhelperplus.arg.name": "имя",
+            "commandhelperplus.arg.message": "сообщение",
+            "commandhelperplus.arg.text": "текст",
+            "commandhelperplus.arg.players": "игроки",
+            "commandhelperplus.arg.player": "игрок",
+            "commandhelperplus.arg.mask": "маска",
+            "commandhelperplus.arg.biome": "биом",
+            "commandhelperplus.arg.structure": "структура",
+            "commandhelperplus.arg.radius": "радиус",
+            "commandhelperplus.arg.angle": "угол",
+            "commandhelperplus.arg.objective": "цель счёта",
+            "commandhelperplus.arg.score": "счёт",
+            "commandhelperplus.arg.team": "команда",
+            "commandhelperplus.arg.members": "участники",
+            "commandhelperplus.arg.color": "цвет",
+            "commandhelperplus.arg.path": "путь NBT",
+            "commandhelperplus.arg.nbt": "NBT",
+            "commandhelperplus.arg.data": "данные",
+            "commandhelperplus.arg.command": "команда",
+            "commandhelperplus.arg.function": "функция",
+            "commandhelperplus.arg.id": "идентификатор",
+            "commandhelperplus.arg.rule": "правило",
+            "commandhelperplus.arg.mode": "режим",
+            "commandhelperplus.arg.gamemode": "режим игры",
+            "commandhelperplus.arg.distance": "расстояние",
+            "commandhelperplus.arg.center": "центр",
+            "commandhelperplus.arg.size": "размер",
+            "commandhelperplus.arg.damage": "урон",
+            "commandhelperplus.arg.tag": "тег",
+            "commandhelperplus.arg.slot": "слот",
+            "commandhelperplus.arg.modifier": "модификатор",
+            "commandhelperplus.arg.title": "заголовок",
+            "commandhelperplus.arg.sound": "звук",
+            "commandhelperplus.arg.volume": "громкость",
+            "commandhelperplus.arg.pitch": "высота тона",
+            "commandhelperplus.arg.minVolume": "мин. громкость",
+            "commandhelperplus.arg.particle": "частица",
+            "commandhelperplus.arg.delta": "разброс",
+            "commandhelperplus.arg.speed": "скорость",
+            "commandhelperplus.arg.force": "принудительно",
+            "commandhelperplus.arg.viewers": "зрители",
+            "commandhelperplus.arg.reason": "причина",
+            "commandhelperplus.arg.key": "ключ",
+            "commandhelperplus.arg.range": "диапазон",
+            "commandhelperplus.arg.min": "мин.",
+            "commandhelperplus.arg.max": "макс.",
+            "commandhelperplus.arg.seed": "сид",
+            "commandhelperplus.arg.dimension": "измерение",
+            "commandhelperplus.arg.filter": "фильтр",
+            "commandhelperplus.arg.predicate": "условие",
+            "commandhelperplus.arg.recipe": "рецепт",
+            "commandhelperplus.arg.advancement": "достижение",
+            "commandhelperplus.arg.criterion": "критерий",
+            "commandhelperplus.arg.attribute": "атрибут",
+            "commandhelperplus.arg.limit": "лимит",
+            "commandhelperplus.arg.displayName": "отображаемое имя",
+            "commandhelperplus.arg.operation": "операция",
+            "commandhelperplus.arg.visible": "видимость",
+            "commandhelperplus.arg.style": "стиль",
+            "commandhelperplus.arg.fadeIn": "появление (тики)",
+            "commandhelperplus.arg.stay": "показ (тики)",
+            "commandhelperplus.arg.fadeOut": "затухание (тики)"
+          }
+          EOF
+
+          cat > src/main/resources/assets/commandhelperplus/lang/en_us.json <<'EOF'
+          {
+            "commandhelperplus.lit.give": "give an item",
+            "commandhelperplus.lit.enchant": "enchant an item",
+            "commandhelperplus.lit.tp": "teleport",
+            "commandhelperplus.lit.teleport": "teleport",
+            "commandhelperplus.lit.summon": "spawn an entity",
+            "commandhelperplus.lit.kill": "kill entities",
+            "commandhelperplus.lit.fill": "fill an area with blocks",
+            "commandhelperplus.lit.setblock": "place a block",
+            "commandhelperplus.lit.clone": "copy an area",
+            "commandhelperplus.lit.effect": "status effects",
+            "commandhelperplus.lit.gamemode": "change game mode",
+            "commandhelperplus.lit.gamerule": "change a game rule",
+            "commandhelperplus.lit.time": "change or query time",
+            "commandhelperplus.lit.weather": "change weather",
+            "commandhelperplus.lit.locate": "find a structure or biome",
+            "commandhelperplus.lit.execute": "run as / at / if conditions",
+            "commandhelperplus.lit.experience": "experience points and levels",
+            "commandhelperplus.lit.xp": "experience points and levels",
+            "commandhelperplus.lit.difficulty": "set difficulty",
+            "commandhelperplus.lit.clear": "clear inventory / clear weather",
+            "commandhelperplus.lit.data": "read or edit NBT data",
+            "commandhelperplus.lit.scoreboard": "scoreboard",
+            "commandhelperplus.lit.tellraw": "send a JSON message",
+            "commandhelperplus.lit.title": "show an on-screen title",
+            "commandhelperplus.lit.worldborder": "world border",
+            "commandhelperplus.lit.spawnpoint": "set spawn point",
+            "commandhelperplus.lit.setworldspawn": "set world spawn",
+            "commandhelperplus.lit.seed": "show world seed",
+            "commandhelperplus.lit.playsound": "play a sound",
+            "commandhelperplus.lit.particle": "spawn particles"
+          }
+          EOF
+
+          echo "Project generated:"
+          find . -type f | sort
+
+      - name: Build
+        working-directory: gen
+        run: gradle build --no-daemon
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: CommandHelperPlus-1.21.1
+          path: gen/build/libs/*.jar
