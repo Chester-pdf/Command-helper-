@@ -1,4 +1,4 @@
-# Command helper+ (Fabric 1.21.1), этап 1: переводы в подсказках команд.
+# Command helper+ (Fabric 1.21.1): переводы в подсказках + /help I want <запрос>.
 # Положи этот файл в репозиторий как .github/workflows/build.yml
 # и запусти Actions -> Build -> Run workflow. Готовый jar будет в Artifacts.
 name: Build
@@ -46,6 +46,7 @@ jobs:
           minecraft_version=1.21.1
           yarn_mappings=1.21.1+build.3
           loader_version=0.16.9
+          fabric_version=0.102.0+1.21.1
           mod_version=1.0.0
           maven_group=dev.commandhelperplus
           archives_base_name=commandhelperplus
@@ -67,6 +68,7 @@ jobs:
               minecraft "com.mojang:minecraft:${project.minecraft_version}"
               mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
               modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
           }
 
           processResources {
@@ -78,6 +80,7 @@ jobs:
 
           tasks.withType(JavaCompile).configureEach {
               it.options.release = 21
+              it.options.encoding = 'UTF-8'
           }
 
           java {
@@ -97,8 +100,12 @@ jobs:
             "license": "MIT",
             "environment": "client",
             "mixins": [ "commandhelperplus.mixins.json" ],
+            "entrypoints": {
+              "client": [ "dev.commandhelperplus.CommandHelperClient" ]
+            },
             "depends": {
               "fabricloader": ">=0.16.0",
+              "fabric-api": "*",
               "minecraft": "~1.21.1",
               "java": ">=21"
             }
@@ -247,13 +254,20 @@ jobs:
                       if (label == null) {
                           continue;
                       }
-                      int w = tr.getWidth(label);
-                      int x = this.area.getX() + this.area.getWidth() + 4;
-                      if (x + w + 2 > screenW) {
-                          x = this.area.getX() - w - 6;
-                      }
                       int y = this.area.getY() + 12 * k;
-                      context.fill(x - 2, y, x + w + 2, y + 12, 0xD0000000);
+                      int areaRight = this.area.getX() + this.area.getWidth();
+                      int x = this.area.getX() + 1 + tr.getWidth(this.suggestions.get(idx).getText()) + 8;
+                      int avail = screenW - 2 - x;
+                      if (avail < 24) {
+                          continue;
+                      }
+                      if (tr.getWidth(label) > avail) {
+                          label = tr.trimToWidth(label, avail - tr.getWidth("\u2026")) + "\u2026";
+                      }
+                      int w = tr.getWidth(label);
+                      if (x + w + 2 > areaRight) {
+                          context.fill(areaRight, y, x + w + 2, y + 12, 0xD0000000);
+                      }
                       context.drawTextWithShadow(tr, label, x, y + 2, 0xFF55FFFF);
                   }
                   context.getMatrices().pop();
@@ -431,6 +445,8 @@ jobs:
             "commandhelperplus.lit.true": "да",
             "commandhelperplus.lit.false": "нет",
             "commandhelperplus.lit.infinite": "бесконечно",
+            "commandhelperplus.lit.I": "я",
+            "commandhelperplus.lit.want": "хочу",
 
             "commandhelperplus.arg.targets": "цели",
             "commandhelperplus.arg.target": "цель",
@@ -521,7 +537,17 @@ jobs:
             "commandhelperplus.arg.style": "стиль",
             "commandhelperplus.arg.fadeIn": "появление (тики)",
             "commandhelperplus.arg.stay": "показ (тики)",
-            "commandhelperplus.arg.fadeOut": "затухание (тики)"
+            "commandhelperplus.arg.fadeOut": "затухание (тики)",
+            "commandhelperplus.arg.request": "запрос",
+
+            "commandhelperplus.msg.header": "Запрос: «%s». Подходят команды:",
+            "commandhelperplus.msg.nomatch": "Не удалось разобрать запрос. Пока умею: выдать предмет, зачаровать, время, погода, режим игры, эффекты, призвать или убить моба, телепорт.",
+            "commandhelperplus.msg.example": "Пример: /help I want зачаровать топор на остроту 5",
+            "commandhelperplus.msg.hold": "возьми предмет в основную руку",
+            "commandhelperplus.msg.coords": "подставь свои координаты",
+            "commandhelperplus.msg.effect": "60 секунд, уровень 1, числа можно поменять",
+            "commandhelperplus.msg.several": "Подходит несколько вариантов, выбери нужный:",
+            "commandhelperplus.msg.click": "Нажми на команду, чтобы вставить её в строку чата."
           }
           EOF
 
@@ -556,7 +582,393 @@ jobs:
             "commandhelperplus.lit.setworldspawn": "set world spawn",
             "commandhelperplus.lit.seed": "show world seed",
             "commandhelperplus.lit.playsound": "play a sound",
-            "commandhelperplus.lit.particle": "spawn particles"
+            "commandhelperplus.lit.particle": "spawn particles",
+            "commandhelperplus.msg.header": "Request: “%s”. Suggested commands:",
+            "commandhelperplus.msg.nomatch": "Could not understand the request. I can handle: give an item, enchant, time, weather, game mode, effects, summon or kill a mob, teleport.",
+            "commandhelperplus.msg.example": "Example: /help I want enchant my axe with sharpness 5",
+            "commandhelperplus.msg.hold": "hold the item in your main hand",
+            "commandhelperplus.msg.coords": "put your own coordinates",
+            "commandhelperplus.msg.effect": "60 seconds, level 1, numbers can be changed",
+            "commandhelperplus.msg.several": "Several options match, pick one:",
+            "commandhelperplus.msg.click": "Click a command to paste it into the chat box."
+          }
+          EOF
+
+          cat > src/main/java/dev/commandhelperplus/CommandHelperClient.java <<'EOF'
+          package dev.commandhelperplus;
+
+          import com.mojang.brigadier.arguments.StringArgumentType;
+          import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+          import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
+
+          public class CommandHelperClient implements ClientModInitializer {
+              @Override
+              public void onInitializeClient() {
+                  ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
+                      LiteralArgumentBuilder<FabricClientCommandSource> help = ClientCommandManager.literal("help");
+                      help.then(ClientCommandManager.literal("I")
+                              .then(ClientCommandManager.literal("want")
+                                      .then(ClientCommandManager.argument("request", StringArgumentType.greedyString())
+                                              .executes(ctx -> {
+                                                  HelpAdvisor.advise(ctx.getSource(), StringArgumentType.getString(ctx, "request"));
+                                                  return 1;
+                                              }))));
+                      dispatcher.register(help);
+                  });
+              }
+          }
+          EOF
+
+          cat > src/main/java/dev/commandhelperplus/HelpAdvisor.java <<'EOF'
+          package dev.commandhelperplus;
+
+          import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.resource.language.I18n;
+          import net.minecraft.registry.Registries;
+          import net.minecraft.registry.RegistryKeys;
+          import net.minecraft.text.ClickEvent;
+          import net.minecraft.text.MutableText;
+          import net.minecraft.text.Style;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Formatting;
+          import net.minecraft.util.Identifier;
+
+          import java.util.ArrayList;
+          import java.util.Collection;
+          import java.util.Comparator;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Map;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          /** Простой разбор запроса "я хочу ..." по шаблонам (без нейросети). */
+          public final class HelpAdvisor {
+              private static final Pattern WORD = Pattern.compile("[\\p{L}\\p{N}]+");
+              private static final Pattern INT = Pattern.compile("-?\\d+");
+
+              private static final Map<String, Integer> NUM_EXACT = Map.ofEntries(
+                      Map.entry("один", 1), Map.entry("одна", 1), Map.entry("одно", 1), Map.entry("one", 1),
+                      Map.entry("два", 2), Map.entry("две", 2), Map.entry("two", 2),
+                      Map.entry("три", 3), Map.entry("three", 3),
+                      Map.entry("four", 4), Map.entry("five", 5), Map.entry("six", 6),
+                      Map.entry("семь", 7), Map.entry("seven", 7), Map.entry("eight", 8),
+                      Map.entry("nine", 9), Map.entry("ten", 10));
+              private static final String[][] NUM_PREFIX = {
+                      {"четыр", "4"}, {"пят", "5"}, {"шест", "6"}, {"восьм", "8"}, {"восем", "8"},
+                      {"девят", "9"}, {"десят", "10"}};
+
+              private record Cand(Identifier id, int matched, int total) {
+              }
+
+              private record Line(String command, String note) {
+              }
+
+              private HelpAdvisor() {
+              }
+
+              private static String msg(String key, Object... args) {
+                  return I18n.translate("commandhelperplus.msg." + key, args);
+              }
+
+              private static List<String> words(String text) {
+                  List<String> out = new ArrayList<>();
+                  Matcher m = WORD.matcher(text.toLowerCase(Locale.ROOT));
+                  while (m.find()) {
+                      out.add(m.group());
+                  }
+                  return out;
+              }
+
+              private static boolean has(List<String> ws, String... prefixes) {
+                  for (String w : ws) {
+                      for (String p : prefixes) {
+                          if (w.startsWith(p)) {
+                              return true;
+                          }
+                      }
+                  }
+                  return false;
+              }
+
+              private static boolean hasWord(List<String> ws, String... exact) {
+                  for (String w : ws) {
+                      for (String e : exact) {
+                          if (w.equals(e)) {
+                              return true;
+                          }
+                      }
+                  }
+                  return false;
+              }
+
+              private static Integer firstNumber(String request, List<String> ws) {
+                  Matcher m = INT.matcher(request);
+                  if (m.find()) {
+                      try {
+                          return Integer.parseInt(m.group());
+                      } catch (NumberFormatException ignored) {
+                          // слишком большое число, идём дальше
+                      }
+                  }
+                  for (String w : ws) {
+                      Integer v = NUM_EXACT.get(w);
+                      if (v != null) {
+                          return v;
+                      }
+                      for (String[] n : NUM_PREFIX) {
+                          if (w.startsWith(n[0]) && w.length() <= n[0].length() + 3) {
+                              return Integer.parseInt(n[1]);
+                          }
+                      }
+                  }
+                  return null;
+              }
+
+              private static int[] score(List<String> nameWords, List<String> req) {
+                  int matched = 0;
+                  int total = 0;
+                  for (String nw : nameWords) {
+                      if (nw.length() < 3) {
+                          continue;
+                      }
+                      total++;
+                      String stem = nw.length() > 4 ? nw.substring(0, 4) : nw;
+                      for (String rw : req) {
+                          if (rw.startsWith(stem)) {
+                              matched++;
+                              break;
+                          }
+                      }
+                  }
+                  return new int[]{matched, total};
+              }
+
+              private static boolean better(int[] a, int[] b) {
+                  boolean af = a[1] > 0 && a[0] == a[1];
+                  boolean bf = b[1] > 0 && b[0] == b[1];
+                  if (af != bf) {
+                      return af;
+                  }
+                  if (af) {
+                      return a[1] > b[1];
+                  }
+                  return a[0] > b[0];
+              }
+
+              private static List<Identifier> find(Collection<Identifier> ids, String[] prefixes, List<String> req) {
+                  List<Cand> cands = new ArrayList<>();
+                  for (Identifier id : ids) {
+                      int[] best = score(words(id.getPath().replace('_', ' ')), req);
+                      for (String p : prefixes) {
+                          String key = p + "." + id.getNamespace() + "." + id.getPath().replace('/', '.');
+                          if (I18n.hasTranslation(key)) {
+                              int[] s = score(words(I18n.translate(key)), req);
+                              if (better(s, best)) {
+                                  best = s;
+                              }
+                          }
+                      }
+                      if (best[0] > 0 && best[1] > 0) {
+                          cands.add(new Cand(id, best[0], best[1]));
+                      }
+                  }
+                  int maxFull = 0;
+                  for (Cand c : cands) {
+                      if (c.matched() == c.total()) {
+                          maxFull = Math.max(maxFull, c.total());
+                      }
+                  }
+                  List<Identifier> out = new ArrayList<>();
+                  if (maxFull > 0) {
+                      for (Cand c : cands) {
+                          if (c.matched() == c.total() && c.total() == maxFull) {
+                              out.add(c.id());
+                          }
+                      }
+                  } else {
+                      int maxM = 0;
+                      for (Cand c : cands) {
+                          maxM = Math.max(maxM, c.matched());
+                      }
+                      for (Cand c : cands) {
+                          if (c.matched() == maxM) {
+                              out.add(c.id());
+                          }
+                      }
+                  }
+                  out.sort(Comparator.comparingInt((Identifier i) -> i.getPath().length()).thenComparing(Identifier::toString));
+                  return out.size() > 5 ? new ArrayList<>(out.subList(0, 5)) : out;
+              }
+
+              public static void advise(FabricClientCommandSource source, String request) {
+                  List<String> ws = words(request);
+                  List<Line> lines = new ArrayList<>();
+                  Integer num = firstNumber(request, ws);
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  boolean used = false;
+                  boolean several = false;
+
+                  if (has(ws, "зачар", "enchant")) {
+                      used = true;
+                      int level = num != null ? Math.max(1, num) : 1;
+                      List<Identifier> found = new ArrayList<>();
+                      if (mc.world != null) {
+                          found = find(mc.world.getRegistryManager().get(RegistryKeys.ENCHANTMENT).getIds(),
+                                  new String[]{"enchantment"}, ws);
+                      }
+                      if (found.isEmpty()) {
+                          lines.add(new Line("/enchant @s <enchantment> " + level, msg("hold")));
+                      } else {
+                          for (Identifier id : found) {
+                              lines.add(new Line("/enchant @s " + id + " " + level, msg("hold")));
+                          }
+                      }
+                  }
+
+                  if (has(ws, "ноч", "night")) {
+                      used = true;
+                      lines.add(new Line("/time set night", null));
+                  }
+                  if (hasWord(ws, "день", "днем", "днём", "day")) {
+                      used = true;
+                      lines.add(new Line("/time set day", null));
+                  }
+                  if (has(ws, "полден", "noon")) {
+                      used = true;
+                      lines.add(new Line("/time set noon", null));
+                  }
+                  if (has(ws, "полноч", "midnight")) {
+                      used = true;
+                      lines.add(new Line("/time set midnight", null));
+                  }
+
+                  if (has(ws, "дожд", "rain")) {
+                      used = true;
+                      lines.add(new Line("/weather rain", null));
+                  }
+                  if (has(ws, "гроз", "thunder", "storm")) {
+                      used = true;
+                      lines.add(new Line("/weather thunder", null));
+                  }
+                  if (has(ws, "ясн", "солн", "clear", "sun")) {
+                      used = true;
+                      lines.add(new Line("/weather clear", null));
+                  }
+
+                  String mode = null;
+                  if (has(ws, "творч", "creative")) {
+                      mode = "creative";
+                  } else if (has(ws, "выжив", "survival")) {
+                      mode = "survival";
+                  } else if (has(ws, "наблюдат", "spectator")) {
+                      mode = "spectator";
+                  } else if (has(ws, "приключ", "adventure")) {
+                      mode = "adventure";
+                  }
+                  if (mode != null) {
+                      used = true;
+                      lines.add(new Line("/gamemode " + mode, null));
+                  }
+
+                  if (has(ws, "телепорт", "teleport") || hasWord(ws, "tp")) {
+                      used = true;
+                      List<String> nums = new ArrayList<>();
+                      Matcher m = INT.matcher(request);
+                      while (m.find()) {
+                          nums.add(m.group());
+                      }
+                      if (nums.size() >= 3) {
+                          lines.add(new Line("/tp @s " + nums.get(0) + " " + nums.get(1) + " " + nums.get(2), null));
+                      } else {
+                          lines.add(new Line("/tp @s <x> <y> <z>", msg("coords")));
+                      }
+                  }
+
+                  boolean kill = has(ws, "убе", "убит", "убь", "kill");
+                  boolean summon = has(ws, "призов", "заспавн", "спавн", "создай", "summon", "spawn");
+                  if (kill || summon) {
+                      List<Identifier> mobs = find(Registries.ENTITY_TYPE.getIds(), new String[]{"entity"}, ws);
+                      if (kill) {
+                          used = true;
+                          if (hasWord(ws, "себя", "меня", "myself", "me")) {
+                              lines.add(new Line("/kill @s", null));
+                          } else if (mobs.isEmpty()) {
+                              lines.add(new Line("/kill @e[type=<entity>]", null));
+                          } else {
+                              for (Identifier id : mobs) {
+                                  lines.add(new Line("/kill @e[type=" + id + "]", null));
+                              }
+                          }
+                      }
+                      if (summon) {
+                          used = true;
+                          if (mobs.isEmpty()) {
+                              lines.add(new Line("/summon <entity> ~ ~ ~", null));
+                          } else {
+                              for (Identifier id : mobs) {
+                                  lines.add(new Line("/summon " + id + " ~ ~ ~", null));
+                              }
+                          }
+                      }
+                  }
+
+                  if (has(ws, "эффект", "effect")) {
+                      used = true;
+                      List<Identifier> effs = find(Registries.STATUS_EFFECT.getIds(), new String[]{"effect"}, ws);
+                      if (effs.isEmpty()) {
+                          lines.add(new Line("/effect give @s <effect> 60 0", msg("effect")));
+                      } else {
+                          for (Identifier id : effs) {
+                              lines.add(new Line("/effect give @s " + id + " 60 0", msg("effect")));
+                          }
+                      }
+                  }
+
+                  boolean giveVerb = has(ws, "дай", "выда", "give", "получ");
+                  if (giveVerb || !used) {
+                      List<Identifier> items = find(Registries.ITEM.getIds(), new String[]{"item", "block"}, ws);
+                      if (!items.isEmpty()) {
+                          several = items.size() > 1;
+                          String count = (num != null && num > 1) ? " " + num : "";
+                          for (Identifier id : items) {
+                              lines.add(new Line("/give @s " + id + count, null));
+                          }
+                      } else if (giveVerb) {
+                          lines.add(new Line("/give @s <item>", null));
+                      }
+                  }
+
+                  if (lines.isEmpty()) {
+                      source.sendFeedback(Text.literal(msg("nomatch")).formatted(Formatting.RED));
+                      source.sendFeedback(Text.literal(msg("example")).formatted(Formatting.GRAY));
+                      return;
+                  }
+
+                  source.sendFeedback(Text.literal(msg("header", request)).formatted(Formatting.GOLD));
+                  if (several) {
+                      source.sendFeedback(Text.literal(msg("several")).formatted(Formatting.YELLOW));
+                  }
+                  for (Line line : lines) {
+                      source.sendFeedback(render(line));
+                  }
+                  source.sendFeedback(Text.literal(msg("click")).formatted(Formatting.DARK_GRAY));
+              }
+
+              private static Text render(Line line) {
+                  Style style = Style.EMPTY.withColor(Formatting.AQUA)
+                          .withClickEvent(new ClickEvent(ClickEvent.Action.SUGGEST_COMMAND, line.command()));
+                  MutableText out = Text.literal("\u2022 ").formatted(Formatting.GRAY);
+                  out.append(Text.literal(line.command()).setStyle(style));
+                  if (line.note() != null) {
+                      out.append(Text.literal("  (" + line.note() + ")").formatted(Formatting.GRAY));
+                  }
+                  return out;
+              }
           }
           EOF
 
