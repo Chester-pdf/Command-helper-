@@ -119,7 +119,8 @@ jobs:
             "compatibilityLevel": "JAVA_21",
             "client": [
               "SuggestionWindowMixin",
-              "ChatInputSuggestorMixin"
+              "ChatInputSuggestorMixin",
+              "ClientPlayNetworkHandlerMixin"
             ],
             "injectors": {
               "defaultRequire": 1
@@ -164,7 +165,7 @@ jobs:
                       return null;
                   }
 
-                  String result = lookup(MOD + ".lit." + text);
+                  String result = lookup(MOD + ".lit." + text.replace(' ', '_'));
                   if (result == null) {
                       for (String prefix : GAME_KEYS) {
                           result = lookup(prefix + "." + ns + "." + path);
@@ -447,6 +448,7 @@ jobs:
             "commandhelperplus.lit.infinite": "бесконечно",
             "commandhelperplus.lit.I": "я",
             "commandhelperplus.lit.want": "хочу",
+            "commandhelperplus.lit.I_want": "я хочу",
 
             "commandhelperplus.arg.targets": "цели",
             "commandhelperplus.arg.target": "цель",
@@ -547,7 +549,10 @@ jobs:
             "commandhelperplus.msg.coords": "подставь свои координаты",
             "commandhelperplus.msg.effect": "60 секунд, уровень 1, числа можно поменять",
             "commandhelperplus.msg.several": "Подходит несколько вариантов, выбери нужный:",
-            "commandhelperplus.msg.click": "Нажми на команду, чтобы вставить её в строку чата."
+            "commandhelperplus.msg.click": "Нажми на команду, чтобы вставить её в строку чата.",
+            "commandhelperplus.msg.onecmd": "одной командой",
+            "commandhelperplus.msg.steps": "или по шагам",
+            "commandhelperplus.msg.unbreak": "неразрушаемость добавляется только при выдаче предмета"
           }
           EOF
 
@@ -590,7 +595,10 @@ jobs:
             "commandhelperplus.msg.coords": "put your own coordinates",
             "commandhelperplus.msg.effect": "60 seconds, level 1, numbers can be changed",
             "commandhelperplus.msg.several": "Several options match, pick one:",
-            "commandhelperplus.msg.click": "Click a command to paste it into the chat box."
+            "commandhelperplus.msg.click": "Click a command to paste it into the chat box.",
+            "commandhelperplus.msg.onecmd": "in one command",
+            "commandhelperplus.msg.steps": "or step by step",
+            "commandhelperplus.msg.unbreak": "unbreakable only works when giving a new item"
           }
           EOF
 
@@ -599,23 +607,32 @@ jobs:
 
           import com.mojang.brigadier.arguments.StringArgumentType;
           import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+          import com.mojang.brigadier.builder.RequiredArgumentBuilder;
           import net.fabricmc.api.ClientModInitializer;
           import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
           import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
           import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 
           public class CommandHelperClient implements ClientModInitializer {
+              private static RequiredArgumentBuilder<FabricClientCommandSource, String> requestArg() {
+                  return ClientCommandManager.argument("request", StringArgumentType.greedyString())
+                          .executes(ctx -> {
+                              HelpAdvisor.advise(ctx.getSource(), StringArgumentType.getString(ctx, "request"));
+                              return 1;
+                          });
+              }
+
               @Override
               public void onInitializeClient() {
                   ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
                       LiteralArgumentBuilder<FabricClientCommandSource> help = ClientCommandManager.literal("help");
-                      help.then(ClientCommandManager.literal("I")
-                              .then(ClientCommandManager.literal("want")
-                                      .then(ClientCommandManager.argument("request", StringArgumentType.greedyString())
-                                              .executes(ctx -> {
-                                                  HelpAdvisor.advise(ctx.getSource(), StringArgumentType.getString(ctx, "request"));
-                                                  return 1;
-                                              }))));
+                      // "I want" и "i want" (и Want) работают одинаково
+                      for (String first : new String[]{"I", "i"}) {
+                          for (String second : new String[]{"want", "Want"}) {
+                              help.then(ClientCommandManager.literal(first)
+                                      .then(ClientCommandManager.literal(second).then(requestArg())));
+                          }
+                      }
                       dispatcher.register(help);
                   });
               }
@@ -640,9 +657,12 @@ jobs:
           import java.util.ArrayList;
           import java.util.Collection;
           import java.util.Comparator;
+          import java.util.HashSet;
+          import java.util.LinkedHashMap;
           import java.util.List;
           import java.util.Locale;
           import java.util.Map;
+          import java.util.Set;
           import java.util.regex.Matcher;
           import java.util.regex.Pattern;
 
@@ -662,7 +682,37 @@ jobs:
                       {"четыр", "4"}, {"пят", "5"}, {"шест", "6"}, {"восьм", "8"}, {"восем", "8"},
                       {"девят", "9"}, {"десят", "10"}};
 
-              private record Cand(Identifier id, int matched, int total) {
+              private static final Set<String> LEVEL_WORDS = Set.of("на", "уровень", "уровня", "level", "lvl", "lv", "to");
+
+              /** Прилагательные и формы, которые не ловятся по названию из языкового файла. */
+              private static final String[][] ENCH_ALIAS = {
+                      {"эффективн", "efficiency"}, {"прочн", "unbreaking"},
+                      {"остр", "sharpness"}, {"шелков", "silk_touch"}, {"шёлков", "silk_touch"}};
+
+              private static final Map<String, Integer> MAX_LEVEL = Map.ofEntries(
+                      Map.entry("sharpness", 5), Map.entry("smite", 5), Map.entry("bane_of_arthropods", 5),
+                      Map.entry("efficiency", 5), Map.entry("power", 5), Map.entry("impaling", 5), Map.entry("density", 5),
+                      Map.entry("protection", 4), Map.entry("fire_protection", 4), Map.entry("blast_protection", 4),
+                      Map.entry("projectile_protection", 4), Map.entry("feather_falling", 4), Map.entry("piercing", 4),
+                      Map.entry("breach", 4),
+                      Map.entry("unbreaking", 3), Map.entry("fortune", 3), Map.entry("looting", 3),
+                      Map.entry("respiration", 3), Map.entry("thorns", 3), Map.entry("depth_strider", 3),
+                      Map.entry("soul_speed", 3), Map.entry("swift_sneak", 3), Map.entry("sweeping_edge", 3),
+                      Map.entry("luck_of_the_sea", 3), Map.entry("lure", 3), Map.entry("loyalty", 3),
+                      Map.entry("riptide", 3), Map.entry("quick_charge", 3), Map.entry("wind_burst", 3),
+                      Map.entry("frost_walker", 2), Map.entry("knockback", 2), Map.entry("fire_aspect", 2),
+                      Map.entry("punch", 2));
+
+              private record Score(int matched, int total, List<String> stems) {
+                  boolean full() {
+                      return total > 0 && matched == total;
+                  }
+              }
+
+              private record Cand(Identifier id, Score score) {
+              }
+
+              private record Found(List<Identifier> ids, boolean full) {
               }
 
               private record Line(String command, String note) {
@@ -706,6 +756,35 @@ jobs:
                   return false;
               }
 
+              /** "эффект" (команда /effect), но не "эффективный". */
+              private static boolean effectIntent(List<String> ws) {
+                  for (String w : ws) {
+                      if (w.startsWith("эффект") && !w.startsWith("эффектив")) {
+                          return true;
+                      }
+                      if (w.equals("effect") || w.equals("effects")) {
+                          return true;
+                      }
+                  }
+                  return false;
+              }
+
+              private static Integer wordToNumber(String w) {
+                  if (w.matches("\\d{1,6}")) {
+                      return Integer.parseInt(w);
+                  }
+                  Integer v = NUM_EXACT.get(w);
+                  if (v != null) {
+                      return v;
+                  }
+                  for (String[] n : NUM_PREFIX) {
+                      if (w.startsWith(n[0]) && w.length() <= n[0].length() + 3) {
+                          return Integer.parseInt(n[1]);
+                      }
+                  }
+                  return null;
+              }
+
               private static Integer firstNumber(String request, List<String> ws) {
                   Matcher m = INT.matcher(request);
                   if (m.find()) {
@@ -716,28 +795,35 @@ jobs:
                       }
                   }
                   for (String w : ws) {
-                      Integer v = NUM_EXACT.get(w);
+                      Integer v = wordToNumber(w);
                       if (v != null) {
                           return v;
-                      }
-                      for (String[] n : NUM_PREFIX) {
-                          if (w.startsWith(n[0]) && w.length() <= n[0].length() + 3) {
-                              return Integer.parseInt(n[1]);
-                          }
                       }
                   }
                   return null;
               }
 
-              private static int[] score(List<String> nameWords, List<String> req) {
+              private static int stemLen(int len) {
+                  if (len <= 4) {
+                      return len;
+                  }
+                  if (len <= 7) {
+                      return 4;
+                  }
+                  return Math.min(7, len - 3);
+              }
+
+              private static Score score(List<String> nameWords, List<String> req) {
                   int matched = 0;
                   int total = 0;
+                  List<String> stems = new ArrayList<>();
                   for (String nw : nameWords) {
                       if (nw.length() < 3) {
                           continue;
                       }
                       total++;
-                      String stem = nw.length() > 4 ? nw.substring(0, 4) : nw;
+                      String stem = nw.substring(0, stemLen(nw.length()));
+                      stems.add(stem);
                       for (String rw : req) {
                           if (rw.startsWith(stem)) {
                               matched++;
@@ -745,64 +831,195 @@ jobs:
                           }
                       }
                   }
-                  return new int[]{matched, total};
+                  return new Score(matched, total, stems);
               }
 
-              private static boolean better(int[] a, int[] b) {
-                  boolean af = a[1] > 0 && a[0] == a[1];
-                  boolean bf = b[1] > 0 && b[0] == b[1];
-                  if (af != bf) {
-                      return af;
+              private static boolean better(Score a, Score b) {
+                  if (a.full() != b.full()) {
+                      return a.full();
                   }
-                  if (af) {
-                      return a[1] > b[1];
+                  if (a.full()) {
+                      return a.total() > b.total();
                   }
-                  return a[0] > b[0];
+                  return a.matched() > b.matched();
               }
 
-              private static List<Identifier> find(Collection<Identifier> ids, String[] prefixes, List<String> req) {
-                  List<Cand> cands = new ArrayList<>();
+              private static List<Cand> candidates(Collection<Identifier> ids, String[] prefixes, List<String> req) {
+                  List<Cand> out = new ArrayList<>();
                   for (Identifier id : ids) {
-                      int[] best = score(words(id.getPath().replace('_', ' ')), req);
+                      Score best = score(words(id.getPath().replace('_', ' ')), req);
                       for (String p : prefixes) {
                           String key = p + "." + id.getNamespace() + "." + id.getPath().replace('/', '.');
                           if (I18n.hasTranslation(key)) {
-                              int[] s = score(words(I18n.translate(key)), req);
+                              Score s = score(words(I18n.translate(key)), req);
                               if (better(s, best)) {
                                   best = s;
                               }
                           }
                       }
-                      if (best[0] > 0 && best[1] > 0) {
-                          cands.add(new Cand(id, best[0], best[1]));
+                      if (best.matched() > 0) {
+                          out.add(new Cand(id, best));
                       }
                   }
+                  return out;
+              }
+
+              /** Лучшие совпадения (самое длинное полное название, иначе больше всего слов). */
+              private static Found find(Collection<Identifier> ids, String[] prefixes, List<String> req) {
+                  List<Cand> cands = candidates(ids, prefixes, req);
                   int maxFull = 0;
                   for (Cand c : cands) {
-                      if (c.matched() == c.total()) {
-                          maxFull = Math.max(maxFull, c.total());
+                      if (c.score().full()) {
+                          maxFull = Math.max(maxFull, c.score().total());
                       }
                   }
                   List<Identifier> out = new ArrayList<>();
-                  if (maxFull > 0) {
+                  boolean full = maxFull > 0;
+                  if (full) {
                       for (Cand c : cands) {
-                          if (c.matched() == c.total() && c.total() == maxFull) {
+                          if (c.score().full() && c.score().total() == maxFull) {
                               out.add(c.id());
                           }
                       }
                   } else {
                       int maxM = 0;
                       for (Cand c : cands) {
-                          maxM = Math.max(maxM, c.matched());
+                          maxM = Math.max(maxM, c.score().matched());
                       }
                       for (Cand c : cands) {
-                          if (c.matched() == maxM) {
+                          if (c.score().matched() == maxM) {
                               out.add(c.id());
                           }
                       }
                   }
                   out.sort(Comparator.comparingInt((Identifier i) -> i.getPath().length()).thenComparing(Identifier::toString));
-                  return out.size() > 5 ? new ArrayList<>(out.subList(0, 5)) : out;
+                  return new Found(out.size() > 5 ? new ArrayList<>(out.subList(0, 5)) : out, full);
+              }
+
+              /** Все полностью совпавшие названия (для зачарований: их может быть несколько). */
+              private static List<Cand> findAllFull(Collection<Identifier> ids, String[] prefixes, List<String> req) {
+                  List<Cand> full = new ArrayList<>();
+                  for (Cand c : candidates(ids, prefixes, req)) {
+                      if (c.score().full()) {
+                          full.add(c);
+                      }
+                  }
+                  List<Cand> out = new ArrayList<>();
+                  for (Cand a : full) {
+                      boolean covered = false;
+                      for (Cand b : full) {
+                          if (b != a && b.score().total() > a.score().total()
+                                  && b.score().stems().containsAll(a.score().stems())) {
+                              covered = true;
+                              break;
+                          }
+                      }
+                      if (!covered) {
+                          out.add(a);
+                      }
+                  }
+                  return out;
+              }
+
+              private static int maxLevel(Identifier id) {
+                  Integer v = MAX_LEVEL.get(id.getPath());
+                  return v != null ? v : 1;
+              }
+
+              /** Зачарования из запроса с уровнями (без числа берётся максимальный уровень). */
+              private static Map<Identifier, Integer> detectEnchants(MinecraftClient mc, List<String> ws) {
+                  Map<Identifier, Integer> pos = new LinkedHashMap<>();
+                  if (mc.world == null) {
+                      return pos;
+                  }
+                  Collection<Identifier> ids = mc.world.getRegistryManager().get(RegistryKeys.ENCHANTMENT).getIds();
+
+                  for (int i = 0; i < ws.size(); i++) {
+                      String w = ws.get(i);
+                      if (w.startsWith("остров")) {
+                          continue;
+                      }
+                      for (String[] a : ENCH_ALIAS) {
+                          if (w.startsWith(a[0])) {
+                              Identifier id = Identifier.tryParse("minecraft:" + a[1]);
+                              if (id != null && ids.contains(id)) {
+                                  pos.putIfAbsent(id, i);
+                              }
+                          }
+                      }
+                  }
+                  for (Cand c : findAllFull(ids, new String[]{"enchantment"}, ws)) {
+                      int idx = -1;
+                      for (int i = 0; i < ws.size() && idx < 0; i++) {
+                          for (String st : c.score().stems()) {
+                              if (ws.get(i).startsWith(st)) {
+                                  idx = i;
+                                  break;
+                              }
+                          }
+                      }
+                      pos.putIfAbsent(c.id(), Math.max(idx, 0));
+                  }
+
+                  List<Map.Entry<Identifier, Integer>> entries = new ArrayList<>(pos.entrySet());
+                  entries.sort(Map.Entry.comparingByValue());
+                  Map<Identifier, Integer> assigned = new LinkedHashMap<>();
+                  Set<Integer> claimed = new HashSet<>();
+                  for (Map.Entry<Identifier, Integer> e : entries) {
+                      int i = e.getValue();
+                      if (i + 1 < ws.size()) {
+                          Integer n = wordToNumber(ws.get(i + 1));
+                          if (n != null) {
+                              assigned.put(e.getKey(), n);
+                              claimed.add(i + 1);
+                          } else if (i + 2 < ws.size() && LEVEL_WORDS.contains(ws.get(i + 1))) {
+                              n = wordToNumber(ws.get(i + 2));
+                              if (n != null) {
+                                  assigned.put(e.getKey(), n);
+                                  claimed.add(i + 2);
+                              }
+                          }
+                      }
+                  }
+                  Map<Identifier, Integer> result = new LinkedHashMap<>();
+                  for (Map.Entry<Identifier, Integer> e : entries) {
+                      Integer lv = assigned.get(e.getKey());
+                      int i = e.getValue();
+                      if (lv == null && i - 1 >= 0 && !claimed.contains(i - 1)) {
+                          Integer n = wordToNumber(ws.get(i - 1));
+                          if (n != null) {
+                              lv = n;
+                              claimed.add(i - 1);
+                          }
+                      }
+                      if (lv == null) {
+                          lv = maxLevel(e.getKey());
+                      }
+                      result.put(e.getKey(), Math.max(1, Math.min(lv, 255)));
+                  }
+                  return result;
+              }
+
+              private static String giveCommand(String item, Map<Identifier, Integer> ench, boolean unbreakable, String count) {
+                  List<String> comps = new ArrayList<>();
+                  if (!ench.isEmpty()) {
+                      StringBuilder sb = new StringBuilder("enchantments={levels:{");
+                      boolean first = true;
+                      for (Map.Entry<Identifier, Integer> e : ench.entrySet()) {
+                          if (!first) {
+                              sb.append(',');
+                          }
+                          first = false;
+                          sb.append('"').append(e.getKey()).append("\":").append(e.getValue());
+                      }
+                      sb.append("}}");
+                      comps.add(sb.toString());
+                  }
+                  if (unbreakable) {
+                      comps.add("unbreakable={}");
+                  }
+                  String comp = comps.isEmpty() ? "" : "[" + String.join(",", comps) + "]";
+                  return "/give @s " + item + comp + count;
               }
 
               public static void advise(FabricClientCommandSource source, String request) {
@@ -810,53 +1027,41 @@ jobs:
                   List<Line> lines = new ArrayList<>();
                   Integer num = firstNumber(request, ws);
                   MinecraftClient mc = MinecraftClient.getInstance();
-                  boolean used = false;
+                  boolean other = false;
                   boolean several = false;
 
-                  if (has(ws, "зачар", "enchant")) {
-                      used = true;
-                      int level = num != null ? Math.max(1, num) : 1;
-                      List<Identifier> found = new ArrayList<>();
-                      if (mc.world != null) {
-                          found = find(mc.world.getRegistryManager().get(RegistryKeys.ENCHANTMENT).getIds(),
-                                  new String[]{"enchantment"}, ws);
-                      }
-                      if (found.isEmpty()) {
-                          lines.add(new Line("/enchant @s <enchantment> " + level, msg("hold")));
-                      } else {
-                          for (Identifier id : found) {
-                              lines.add(new Line("/enchant @s " + id + " " + level, msg("hold")));
-                          }
-                      }
-                  }
+                  boolean enchantVerb = has(ws, "зачар", "enchant");
+                  boolean giveVerb = has(ws, "дай", "выда", "give", "получ");
+                  boolean unbreakable = has(ws, "неразруш", "небьющ", "неломающ", "вечн", "unbreakable", "indestructible");
+                  Map<Identifier, Integer> ench = detectEnchants(mc, ws);
 
                   if (has(ws, "ноч", "night")) {
-                      used = true;
+                      other = true;
                       lines.add(new Line("/time set night", null));
                   }
                   if (hasWord(ws, "день", "днем", "днём", "day")) {
-                      used = true;
+                      other = true;
                       lines.add(new Line("/time set day", null));
                   }
                   if (has(ws, "полден", "noon")) {
-                      used = true;
+                      other = true;
                       lines.add(new Line("/time set noon", null));
                   }
                   if (has(ws, "полноч", "midnight")) {
-                      used = true;
+                      other = true;
                       lines.add(new Line("/time set midnight", null));
                   }
 
                   if (has(ws, "дожд", "rain")) {
-                      used = true;
+                      other = true;
                       lines.add(new Line("/weather rain", null));
                   }
                   if (has(ws, "гроз", "thunder", "storm")) {
-                      used = true;
+                      other = true;
                       lines.add(new Line("/weather thunder", null));
                   }
                   if (has(ws, "ясн", "солн", "clear", "sun")) {
-                      used = true;
+                      other = true;
                       lines.add(new Line("/weather clear", null));
                   }
 
@@ -871,12 +1076,12 @@ jobs:
                       mode = "adventure";
                   }
                   if (mode != null) {
-                      used = true;
+                      other = true;
                       lines.add(new Line("/gamemode " + mode, null));
                   }
 
                   if (has(ws, "телепорт", "teleport") || hasWord(ws, "tp")) {
-                      used = true;
+                      other = true;
                       List<String> nums = new ArrayList<>();
                       Matcher m = INT.matcher(request);
                       while (m.find()) {
@@ -892,9 +1097,9 @@ jobs:
                   boolean kill = has(ws, "убе", "убит", "убь", "kill");
                   boolean summon = has(ws, "призов", "заспавн", "спавн", "создай", "summon", "spawn");
                   if (kill || summon) {
-                      List<Identifier> mobs = find(Registries.ENTITY_TYPE.getIds(), new String[]{"entity"}, ws);
+                      List<Identifier> mobs = find(Registries.ENTITY_TYPE.getIds(), new String[]{"entity"}, ws).ids();
                       if (kill) {
-                          used = true;
+                          other = true;
                           if (hasWord(ws, "себя", "меня", "myself", "me")) {
                               lines.add(new Line("/kill @s", null));
                           } else if (mobs.isEmpty()) {
@@ -906,7 +1111,7 @@ jobs:
                           }
                       }
                       if (summon) {
-                          used = true;
+                          other = true;
                           if (mobs.isEmpty()) {
                               lines.add(new Line("/summon <entity> ~ ~ ~", null));
                           } else {
@@ -917,9 +1122,9 @@ jobs:
                       }
                   }
 
-                  if (has(ws, "эффект", "effect")) {
-                      used = true;
-                      List<Identifier> effs = find(Registries.STATUS_EFFECT.getIds(), new String[]{"effect"}, ws);
+                  if (effectIntent(ws)) {
+                      other = true;
+                      List<Identifier> effs = find(Registries.STATUS_EFFECT.getIds(), new String[]{"effect"}, ws).ids();
                       if (effs.isEmpty()) {
                           lines.add(new Line("/effect give @s <effect> 60 0", msg("effect")));
                       } else {
@@ -929,17 +1134,48 @@ jobs:
                       }
                   }
 
-                  boolean giveVerb = has(ws, "дай", "выда", "give", "получ");
-                  if (giveVerb || !used) {
-                      List<Identifier> items = find(Registries.ITEM.getIds(), new String[]{"item", "block"}, ws);
-                      if (!items.isEmpty()) {
-                          several = items.size() > 1;
-                          String count = (num != null && num > 1) ? " " + num : "";
-                          for (Identifier id : items) {
-                              lines.add(new Line("/give @s " + id + count, null));
+                  // предметы, зачарования, неразрушаемость
+                  boolean magic = enchantVerb || !ench.isEmpty() || unbreakable;
+                  boolean wantItem = giveVerb || (!enchantVerb && (magic || !other));
+                  List<Identifier> itemIds = new ArrayList<>();
+                  if (wantItem) {
+                      Found items = find(Registries.ITEM.getIds(), new String[]{"item", "block"}, ws);
+                      if (giveVerb || items.full()) {
+                          itemIds = items.ids();
+                      }
+                  }
+                  boolean composed = false;
+                  String count = (!magic && num != null && num > 1) ? " " + num : "";
+                  String how = magic ? msg("onecmd") : null;
+
+                  if (wantItem && !itemIds.isEmpty()) {
+                      composed = true;
+                      several = itemIds.size() > 1;
+                      for (Identifier id : itemIds) {
+                          lines.add(new Line(giveCommand(id.toString(), ench, unbreakable, count), how));
+                      }
+                      if (!ench.isEmpty() && itemIds.size() == 1) {
+                          lines.add(new Line("/give @s " + itemIds.get(0), msg("steps")));
+                          for (Map.Entry<Identifier, Integer> e : ench.entrySet()) {
+                              lines.add(new Line("/enchant @s " + e.getKey() + " " + e.getValue(), msg("hold")));
                           }
-                      } else if (giveVerb) {
-                          lines.add(new Line("/give @s <item>", null));
+                      }
+                  } else if (wantItem && giveVerb) {
+                      composed = true;
+                      lines.add(new Line(giveCommand("<item>", ench, unbreakable, ""), how));
+                  }
+
+                  if (!composed) {
+                      if (!ench.isEmpty()) {
+                          for (Map.Entry<Identifier, Integer> e : ench.entrySet()) {
+                              lines.add(new Line("/enchant @s " + e.getKey() + " " + e.getValue(), msg("hold")));
+                          }
+                      } else if (enchantVerb) {
+                          int level = num != null ? Math.max(1, num) : 1;
+                          lines.add(new Line("/enchant @s <enchantment> " + level, msg("hold")));
+                      }
+                      if (unbreakable) {
+                          lines.add(new Line("/give @s <item>[unbreakable={}]", msg("unbreak")));
                       }
                   }
 
@@ -968,6 +1204,46 @@ jobs:
                       out.append(Text.literal("  (" + line.note() + ")").formatted(Formatting.GRAY));
                   }
                   return out;
+              }
+          }
+          EOF
+
+          cat > src/main/java/dev/commandhelperplus/mixin/ClientPlayNetworkHandlerMixin.java <<'EOF'
+          package dev.commandhelperplus.mixin;
+
+          import com.mojang.brigadier.CommandDispatcher;
+          import com.mojang.brigadier.arguments.StringArgumentType;
+          import com.mojang.brigadier.builder.RequiredArgumentBuilder;
+          import com.mojang.brigadier.tree.CommandNode;
+          import net.minecraft.client.network.ClientPlayNetworkHandler;
+          import net.minecraft.command.CommandSource;
+          import net.minecraft.network.packet.s2c.play.CommandTreeS2CPacket;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(ClientPlayNetworkHandler.class)
+          public abstract class ClientPlayNetworkHandlerMixin {
+              /**
+               * Fabric при объединении клиентских команд с серверными теряет подкоманды у "help",
+               * поэтому подсказку "I want" добавляем в дерево команд сами (только для подсказок).
+               */
+              @Inject(method = "onCommandTree", at = @At("TAIL"))
+              private void commandhelperplus$addHelpHint(CommandTreeS2CPacket packet, CallbackInfo ci) {
+                  CommandDispatcher<CommandSource> dispatcher = ((ClientPlayNetworkHandler) (Object) this).getCommandDispatcher();
+                  CommandNode<CommandSource> help = dispatcher.getRoot().getChild("help");
+                  if (help == null) {
+                      return;
+                  }
+                  help.addChild(RequiredArgumentBuilder.<CommandSource, String>argument("request", StringArgumentType.greedyString())
+                          .suggests((context, builder) -> {
+                              if ("i want".startsWith(builder.getRemainingLowerCase())) {
+                                  builder.suggest("I want");
+                              }
+                              return builder.buildFuture();
+                          })
+                          .build());
               }
           }
           EOF
